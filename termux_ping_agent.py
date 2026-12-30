@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hadi public bridge: read-only STATUS and PING commands only. Never executes shell."""
+"""Hadi public bridge: fixed read-only diagnostics. Never executes shell or reads file contents."""
 import json
 import platform
 import subprocess
@@ -11,6 +11,11 @@ ISSUE = "1"
 OWNER = "webartistsir-coder"
 STATE = Path.home() / ".hadi_bridge_last_nonce"
 INTERVAL = 5
+HOME = Path.home()
+ROOTS = {
+    "AIVideoEditor": HOME / "storage" / "shared" / "AIVideoEditor",
+    "MotionStudio_Backups": HOME / "storage" / "shared" / "MotionStudio_Backups",
+}
 
 def gh(args):
     p = subprocess.run(["gh", *args], check=True, capture_output=True, text=True, timeout=30)
@@ -18,41 +23,45 @@ def gh(args):
 
 def make_result(command, nonce):
     result = {
-        "nonce": nonce,
-        "command": command,
-        "status": "OK",
-        "python": platform.python_version(),
-        "system": platform.system(),
+        "nonce": nonce, "command": command, "status": "OK",
+        "python": platform.python_version(), "system": platform.system(),
         "machine": platform.machine(),
     }
-    if command == "STATUS":
-        result["storage_shared_available"] = (Path.home() / "storage" / "shared").is_dir()
-        result["motionstudio_backup_folder_available"] = (Path.home() / "storage" / "shared" / "MotionStudio_Backups").is_dir()
-        result["aivideoeditor_folder_available"] = (Path.home() / "storage" / "shared" / "AIVideoEditor").is_dir()
+    if command in {"STATUS", "LIST"}:
+        result["storage_shared_available"] = (HOME / "storage" / "shared").is_dir()
+        result["project_folders"] = {name: path.is_dir() for name, path in ROOTS.items()}
+    if command == "LIST":
+        result["directories"] = {}
+        for name, path in ROOTS.items():
+            if not path.is_dir():
+                result["directories"][name] = {"exists": False}
+                continue
+            try:
+                entries = sorted(p.name + ("/" if p.is_dir() else "") for p in path.iterdir())
+                result["directories"][name] = {"exists": True, "entries": entries[:80], "truncated": len(entries) > 80}
+            except OSError as exc:
+                result["directories"][name] = {"exists": True, "error": type(exc).__name__}
     return result
 
 def main():
     gh(["auth", "status"])
-    print("Hadi bridge running. Allowed commands: PING, STATUS. No shell or file-content access.")
+    print("Hadi bridge running. Allowed commands: PING, STATUS, LIST. No shell or file-content access.")
     last = STATE.read_text().strip() if STATE.exists() else ""
     while True:
         try:
             comments = json.loads(gh(["api", "--method", "GET", f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100"]))
             for c in comments:
                 body = (c.get("body") or "").strip()
-                if c.get("user", {}).get("login") != OWNER:
-                    continue
-                if not body.startswith("HADI_CMD:"):
+                if c.get("user", {}).get("login") != OWNER or not body.startswith("HADI_CMD:"):
                     continue
                 parts = body.split(":", 2)
                 if len(parts) != 3:
                     continue
                 _, command, nonce = parts
                 command, nonce = command.strip(), nonce.strip()
-                if command not in {"PING", "STATUS"} or not nonce or nonce == last or len(nonce) > 80:
+                if command not in {"PING", "STATUS", "LIST"} or not nonce or nonce == last or len(nonce) > 80:
                     continue
-                result = make_result(command, nonce)
-                reply = "HADI_RESULT:" + json.dumps(result, separators=(",", ":"))
+                reply = "HADI_RESULT:" + json.dumps(make_result(command, nonce), separators=(",", ":"))
                 gh(["api", "--method", "POST", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", "body=" + reply])
                 STATE.write_text(nonce)
                 last = nonce
