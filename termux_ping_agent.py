@@ -9,7 +9,7 @@ from pathlib import Path
 REPO = "webartistsir-coder/Hadi"
 ISSUE = "1"
 OWNER = "webartistsir-coder"
-STATE = Path.home() / ".hadi_bridge_last_nonce"
+STATE = Path.home() / ".hadi_bridge_last_comment_id"
 INTERVAL = 5
 HOME = Path.home()
 ROOTS = {
@@ -46,11 +46,21 @@ def make_result(command, nonce):
 def main():
     gh(["auth", "status"])
     print("Hadi bridge running. Allowed commands: PING, STATUS, LIST. No shell or file-content access.")
-    last = STATE.read_text().strip() if STATE.exists() else ""
+    cursor = int(STATE.read_text().strip()) if STATE.exists() else None
     while True:
         try:
             comments = json.loads(gh(["api", "--method", "GET", f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100"]))
+            comments.sort(key=lambda c: int(c.get("id", 0)))
+            if cursor is None:
+                cursor = max((int(c.get("id", 0)) for c in comments), default=0)
+                STATE.write_text(str(cursor))
+                print("Bridge ready; waiting for new commands.")
             for c in comments:
+                comment_id = int(c.get("id", 0))
+                if comment_id <= cursor:
+                    continue
+                cursor = comment_id
+                STATE.write_text(str(cursor))
                 body = (c.get("body") or "").strip()
                 if c.get("user", {}).get("login") != OWNER or not body.startswith("HADI_CMD:"):
                     continue
@@ -59,12 +69,10 @@ def main():
                     continue
                 _, command, nonce = parts
                 command, nonce = command.strip(), nonce.strip()
-                if command not in {"PING", "STATUS", "LIST"} or not nonce or nonce == last or len(nonce) > 80:
+                if command not in {"PING", "STATUS", "LIST"} or not nonce or len(nonce) > 80:
                     continue
                 reply = "HADI_RESULT:" + json.dumps(make_result(command, nonce), separators=(",", ":"))
                 gh(["api", "--method", "POST", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", "body=" + reply])
-                STATE.write_text(nonce)
-                last = nonce
                 print(command + " acknowledged:", nonce)
             time.sleep(INTERVAL)
         except KeyboardInterrupt:
