@@ -17,13 +17,12 @@ def gh(args):
     return p.stdout
 
 def main():
-    if not gh(["auth", "status"]):
-        raise SystemExit("GitHub CLI authentication required.")
+    gh(["auth", "status"])
     print("Hadi PING agent running. Only HADI_CMD:PING:<nonce> is accepted. Ctrl+C to stop.")
     last = STATE.read_text().strip() if STATE.exists() else ""
     while True:
         try:
-            comments = json.loads(gh(["api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", "per_page=100"]))
+            comments = json.loads(gh(["api", "--method", "GET", f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100"]))
             for c in comments:
                 body = (c.get("body") or "").strip()
                 if c.get("user", {}).get("login") != OWNER or not body.startswith("HADI_CMD:PING:"):
@@ -39,7 +38,7 @@ def main():
                     "machine": platform.machine(),
                 }
                 reply = "HADI_RESULT:" + json.dumps(result, separators=(",", ":"))
-                gh(["api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", "body=" + reply])
+                gh(["api", "--method", "POST", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", "body=" + reply])
                 STATE.write_text(nonce)
                 last = nonce
                 print("PING acknowledged:", nonce)
@@ -47,6 +46,10 @@ def main():
         except KeyboardInterrupt:
             print("\nStopped.")
             return
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or str(exc)).strip()
+            print("Bridge API error:", detail[:500])
+            time.sleep(INTERVAL)
         except Exception as exc:
             print("Bridge poll error:", str(exc)[:300])
             time.sleep(INTERVAL)
