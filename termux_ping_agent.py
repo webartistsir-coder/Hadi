@@ -48,15 +48,23 @@ def make_result(command, nonce):
             result["archive"] = {"exists": False}
         else:
             try:
+                stat = ARCHIVE.stat()
+                names = []
                 with tarfile.open(ARCHIVE, "r:gz") as tf:
-                    names = [m.name for m in tf.getmembers()]
+                    for member in tf:
+                        names.append(member.name)
+                        if len(names) >= 251:
+                            break
                 result["archive"] = {
                     "exists": True, "name": ARCHIVE.name,
-                    "member_count": len(names), "entries": names[:250],
+                    "size_bytes": stat.st_size, "entries": names[:250],
                     "truncated": len(names) > 250,
                 }
-            except (OSError, tarfile.TarError) as exc:
-                result["archive"] = {"exists": True, "error": type(exc).__name__}
+            except Exception as exc:
+                result["archive"] = {
+                    "exists": True, "error": type(exc).__name__,
+                    "detail": str(exc)[:180],
+                }
     return result
 
 def main():
