@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Hadi Termux Bridge worker: read-only, allowlisted prototype.
 
-Requires Python 3, GitHub CLI (gh), and gh auth login on the Termux device.
-Never runs arbitrary shell commands. Handles JSON tasks in open GitHub issues
-carrying the configured label.
+This prototype is NOT a production-secure remote shell. It only supports
+ping, directory listing, bounded text reads, and git status. It refuses to
+poll a public repository because issue bodies/comments would be public.
 """
 from __future__ import annotations
 import json
@@ -23,10 +23,13 @@ BLOCKED_NAMES = {".env", ".env.local", ".env.production", "config.json",
                  "credentials.json", "secrets.json", "id_rsa", "id_ed25519"}
 BLOCKED_SUFFIXES = {".pem", ".key", ".p12", ".pfx"}
 
-def gh_api(endpoint: str, *args: str) -> str:
-    result = subprocess.run(["gh", "api", endpoint, *args], check=True,
-                            capture_output=True, text=True, timeout=30)
+def run_gh(args: list[str], timeout: int = 30) -> str:
+    result = subprocess.run(["gh", *args], check=True, capture_output=True,
+                            text=True, timeout=timeout)
     return result.stdout
+
+def gh_api(endpoint: str, *args: str) -> str:
+    return run_gh(["api", endpoint, *args])
 
 def safe_path(relative: str) -> Path:
     candidate = (ROOT / relative).resolve()
@@ -41,13 +44,13 @@ def safe_path(relative: str) -> Path:
 def handle(task: dict[str, Any]) -> str:
     op = task.get("op")
     if op == "ping":
-        return json.dumps({"ok": True, "worker": "online", "root": str(ROOT)})
+        return json.dumps({"ok": True, "worker": "online"})
     if op == "list_dir":
         path = safe_path(str(task.get("path", ".")))
         if not path.is_dir():
             raise ValueError("Requested path is not a directory.")
         names = sorted(p.name + ("/" if p.is_dir() else "") for p in path.iterdir())
-        return json.dumps({"path": str(path.relative_to(ROOT)), "entries": names[:200]}, ensure_ascii=False)
+        return json.dumps({"entries": names[:200]}, ensure_ascii=False)
     if op == "read_text":
         path = safe_path(str(task.get("path", "")))
         if not path.is_file():
@@ -62,18 +65,23 @@ def handle(task: dict[str, Any]) -> str:
         if result.returncode:
             raise ValueError(result.stderr.strip()[:1000] or "Not a Git working tree.")
         return result.stdout[:MAX_OUTPUT]
-    raise ValueError("Operation not allowlisted. Allowed: ping, list_dir, read_text, git_status.")
+    raise ValueError("Operation not allowlisted: ping, list_dir, read_text, git_status.")
 
 def main() -> None:
     if not REPO or "/" not in REPO:
-        raise SystemExit("Set HADI_BRIDGE_REPO to a PRIVATE repository in owner/name form.")
-    print(f"Hadi Bridge worker started. Repo={REPO}; root={ROOT}; label={LABEL}")
-    print("Read-only allowlist active. Press Ctrl+C to stop.")
+        raise SystemExit("Set HADI_BRIDGE_REPO to owner/name for a PRIVATE repository.")
+    try:
+        metadata = json.loads(run_gh(["repo", "view", REPO, "--json", "isPrivate"]))
+    except Exception as exc:
+        raise SystemExit(f"Cannot verify repository privacy; refusing to start: {exc}")
+    if metadata.get("isPrivate") is not True:
+        raise SystemExit("SECURITY STOP: repository is public. Worker will not start.")
+    print(f"Hadi Bridge read-only worker started. Repo={REPO}; label={LABEL}")
     while True:
         try:
-            raw = gh_api(f"repos/{REPO}/issues", "-f", "state=open",
-                         "-f", f"labels={LABEL}", "-f", "per_page=20")
-            for issue in json.loads(raw):
+            issues = json.loads(gh_api(f"repos/{REPO}/issues", "-f", "state=open",
+                                      "-f", f"labels={LABEL}", "-f", "per_page=20"))
+            for issue in issues:
                 if "pull_request" in issue:
                     continue
                 number = issue["number"]
@@ -81,13 +89,12 @@ def main() -> None:
                     task = json.loads(issue.get("body") or "{}")
                     if not isinstance(task, dict):
                         raise ValueError("Issue body must be a JSON object.")
-                    output = handle(task)
-                    response = "HADI_BRIDGE_RESULT\n" + output[:MAX_OUTPUT]
+                    response = "HADI_BRIDGE_RESULT\n" + handle(task)[:MAX_OUTPUT]
                 except Exception as exc:
                     response = "HADI_BRIDGE_ERROR\n" + str(exc)[:1000]
                 gh_api(f"repos/{REPO}/issues/{number}/comments", "-f", "body=" + response)
                 gh_api(f"repos/{REPO}/issues/{number}", "-X", "PATCH", "-f", "state=closed")
-                print(f"Processed issue #{number}; result posted to repository.")
+                print(f"Processed issue #{number}.")
         except KeyboardInterrupt:
             print("\nWorker stopped.")
             return
